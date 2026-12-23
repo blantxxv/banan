@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,6 +66,7 @@ var (
 		"1194":  true,
 		"4500":  true,
 		"51820": true, // WireGuard
+		"51888": true, // WireGuard на соседнем порту
 		// TLS-порты нод/мостов/фронтов (см. haproxy/Reality/Hysteria2 на флоте)
 		"2053": true,
 		"2083": true,
@@ -214,7 +216,8 @@ var trackerPorts = []string{
 	"6771",                         // Local Service Discovery (BEP14)
 	"4662", "4661", "4672", "4665", // eDonkey/eMule
 	"411", "412", "1214", "4242",
-	"8999", "3659",
+	"8999",
+	// 3659 убран: это UDP-порт сетевых игр EA (FC/FIFA, Battlefield), а не торренты
 }
 
 // Стандартные порты BitTorrent-клиентов (диапазон входящих подключений пиров).
@@ -242,44 +245,53 @@ var torrentDestDomains = []string{
 	"tracker.files.fm",
 }
 
-var torrentDestKeywords = []string{
-	"torrent", "bittorrent", "rutracker", "rutor", "piratebay", "thepiratebay",
-	"opentrackr", "1337x", "rarbg", "demonoid", "yggtorrent",
-	"limetorrents", "torrentgalaxy", "zooqle",
-	"skytorrents", "torrentz", "btdigg", "nnmclub", "tapochek", "kinozal",
-	"fast-torrent", "qbittorrent", "utorrent", "webtorrent",
-	"opentracker", "publictracker",
-	"btih", "infohash",
+// Домены трекеров: совпадает сам домен и его поддомены. Подстрокой их сравнивать
+// нельзя: «dler.org» находился внутри случайных имён вида …wordler.org.
+var torrentDestSuffixes = []string{
 	"openbittorrent.com", "opentrackr.org", "coppersurfer.tk", "leechers-paradise.org",
 	"internetwarriors.net", "torrent.eu.org", "moeking.me", "bt-hash.com",
 	"dutchtracking.com", "justseed.it", "zer0day.to", "cyberia.is", "explodie.org",
 	"bittor.pw", "theoks.net", "wepzone.net", "lilithraws.cf",
-	"tamersunion.org", "noobsubs.net", "nitrix.me", "qu.ax",
-	"btdigg.org", "bt4g.com", "torrentz2.eu", "kickasstorrents",
-	"archive.org/download", "i2p.rocks", "zerobytes.xyz",
+	"tamersunion.org", "noobsubs.net", "nitrix.me", "tracker.qu.ax",
+	"btdigg.org", "bt4g.com", "torrentz2.eu", "i2p.rocks", "zerobytes.xyz",
 	"vulnix.sh", "publictracker.xyz", "skynetcloud.site", "altrosky.nl",
-	"dpiui.reedlan.com", "zum.bi", "dler.org", "nyaatracker.com",
+	"dpiui.reedlan.com", "zum.bi", "nyaatracker.com",
+	"tracker.dler.org", "tracker2.dler.org", "tracker.dler.com",
 	"trakx.nibba.trade", "itzmx.com", "sakurato.xyz", "leech.ie",
-	"animereactor.ru", "kamigami.org", "shkinev.me",
+	"animereactor.ru", "kamigami.org", "shkinev.me", "torrent4me.com",
 }
 
-// torrentDestWords совпадают только целым словом имени (с цифрами на конце):
-// подстрока ловила announcement.* (API приложений) и случайные домены вроде
-// thismagnetneon.com, dvdcompanyaa.net, doctorlockerbits.com, furnituretracker.net.
+// Слова торрент-имён. На обычном порту совпадают только целым словом имени (слова
+// разделены точкой, дефисом и подчёркиванием; цифры и «s» на конце не считаются):
+// подстрока банила за случайные имена doctorrent.org, …torrentals.org,
+// croconstrutora.com.br, nutritiontrutrackercricket.net на :53/:554/:993.
+// На порту трекера имя и порт подтверждают друг друга, и слово ищется где угодно
+// (freerutor.com:2710), см. torrentPort.
 var torrentDestWords = map[string]bool{
-	"announce": true, "magnet": true, "magnetdl": true, "nyaa": true, "eztv": true, "eztvx": true,
+	"torrent": true, "bittorrent": true, "rutracker": true, "rutor": true, "piratebay": true, "thepiratebay": true,
+	"opentrackr": true, "1337x": true, "rarbg": true, "demonoid": true, "yggtorrent": true,
+	"limetorrent": true, "torrentgalaxy": true, "zooqle": true, "skytorrent": true, "torrentz": true,
+	"btdigg": true, "nnmclub": true, "tapochek": true, "kinozal": true,
+	"qbittorrent": true, "utorrent": true, "webtorrent": true, "kickasstorrent": true,
+	"opentracker": true, "publictracker": true, "btih": true, "infohash": true,
+	"announce": true, "magnetdl": true, "nyaa": true, "eztv": true, "eztvx": true,
 	"torlock": true, "retracker": true,
 }
 
-// hasTorrentWord: есть ли в имени хоста слово из torrentDestWords. Слова
-// разделены точками и дефисами, цифры в конце не считаются (announce2).
+// hasTorrentWord: есть ли в имени хоста слово из torrentDestWords целиком.
 func hasTorrentWord(host string) bool {
 	for _, w := range strings.FieldsFunc(host, func(r rune) bool { return r == '.' || r == '-' || r == '_' }) {
-		if torrentDestWords[strings.TrimRight(w, "0123456789")] {
+		if torrentDestWords[w] || torrentDestWords[strings.TrimSuffix(strings.TrimRight(w, "0123456789"), "s")] {
 			return true
 		}
 	}
 	return false
+}
+
+// torrentPort: порты, на которых живут только трекеры и BitTorrent-клиенты.
+func torrentPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return err == nil && (n == 6969 || n == 2710 || n == 1337 || n == 51413 || (n >= btPortLo && n <= btPortHi))
 }
 
 var bypassDomains = []string{
@@ -305,6 +317,8 @@ var bypassDomains = []string{
 	"appsflyer.com", "adjust.com", "amplitude.com",
 	"ekatox.com", "ekatox-ru.com",
 	"smartcallback.ru",
+	// Свои трекеры для раздачи законных файлов: обновления игры, архив, дистрибутивы Linux.
+	"stalcraft.net", "archive.org", "ubuntu.com", "debian.org", "fedoraproject.org",
 }
 
 // ── Белый список (защита своей инфраструктуры) ──────────────────────────────
@@ -442,12 +456,25 @@ func ipsetSuffix(ip string) string {
 }
 
 func ensureDependencies() {
-	for _, dep := range []string{"conntrack", "iptables", "ipset", "netstat"} {
-		if _, err := exec.LookPath(dep); err != nil {
-			exec.Command("apt-get", "update").Run()
-			exec.Command("apt-get", "install", "-y", dep).Run()
+	if pkgs := missingPackages(exec.LookPath, slices.Contains(os.Args[1:], "--netstat")); len(pkgs) > 0 {
+		exec.Command("apt-get", "update").Run()
+		exec.Command("apt-get", append([]string{"install", "-y"}, pkgs...)...).Run()
+	}
+}
+
+// missingPackages — пакеты для недостающих программ. netstat нужен только с --netstat,
+// а пакет зовётся net-tools: раньше apt искал «netstat» при каждом запуске и защита ждала до 16 с.
+func missingPackages(look func(string) (string, error), netstat bool) (pkgs []string) {
+	need := [][2]string{{"conntrack", "conntrack"}, {"iptables", "iptables"}, {"ipset", "ipset"}}
+	if netstat {
+		need = append(need, [2]string{"netstat", "net-tools"})
+	}
+	for _, n := range need {
+		if _, err := look(n[0]); err != nil {
+			pkgs = append(pkgs, n[1])
 		}
 	}
+	return pkgs
 }
 
 func cleanupDPI() {
@@ -465,20 +492,25 @@ func cleanupDPI() {
 					continue
 				}
 				for _, chain := range dpiHooks {
-					dir := "--dport"
 					if chain == "INPUT" {
-						dir = "--sport"
+						deleteAll(ipt, sportDropArgs("-D", chain, proto, port))
+						deleteAll(ipt, legacySportDropArgs("-D", chain, proto, port))
+						continue
 					}
-					exec.Command(ipt, "-D", chain, "-p", proto, dir, port, "-j", "DROP").Run()
+					deleteAll(ipt, dportDropArgs("-D", chain, proto, port))
+					deleteAll(ipt, legacyDportDropArgs("-D", chain, proto, port))
 				}
 			}
 			for _, port := range clientPorts {
 				if vpnPorts[port] {
 					continue
 				}
-				exec.Command(ipt, "-D", "FORWARD", "-p", proto, "--dport", port, "-j", "DROP").Run()
-				exec.Command(ipt, "-D", "FORWARD", "-p", proto, "--sport", port, "-j", "DROP").Run()
-				exec.Command(ipt, "-D", "INPUT", "-p", proto, "--sport", port, "-j", "DROP").Run()
+				deleteAll(ipt, dportDropArgs("-D", "FORWARD", proto, port))
+				deleteAll(ipt, legacyDportDropArgs("-D", "FORWARD", proto, port))
+				for _, chain := range []string{"FORWARD", "INPUT"} {
+					deleteAll(ipt, sportDropArgs("-D", chain, proto, port))
+					deleteAll(ipt, legacySportDropArgs("-D", chain, proto, port))
+				}
 			}
 		}
 	}
@@ -801,6 +833,9 @@ func torrentBanworthy(dest string, tagged bool) bool {
 	if net.ParseIP(host) != nil {
 		return true // голый IP пира
 	}
+	if hostSuffixIn(host, bypassDomains) {
+		return false
+	}
 	if dhtBootstrapHost(host) && hostSuffixIn(host, torrentServiceDomains) {
 		return true
 	}
@@ -815,11 +850,15 @@ func torrentBanworthy(dest string, tagged bool) bool {
 	if tagged {
 		return true
 	}
-	// без тега: на веб-портах только явные трекеры (выше); нестандартный порт — анонс
-	return !web && isDomainTorrent(dest)
+	// Без тега: на веб-портах только явные трекеры (выше), на нестандартном порту — анонс.
+	// Служебные порты (53, 554, 21, 23, 993…) не в счёт: в живых логах там не нашлось ни
+	// одного трекера, только случайные имена. UDP 80 — обычный порт UDP-трекера.
+	p, _ := strconv.Atoi(port)
+	return (p > 1024 || (p == 80 && strings.HasPrefix(dest, "udp:"))) && isDomainTorrent(dest)
 }
 
 func isDomainTorrent(dest string) bool {
+	udp := strings.HasPrefix(dest, "udp:")
 	dest = strings.TrimPrefix(dest, "tcp:")
 	dest = strings.TrimPrefix(dest, "udp:")
 	host, port, _ := net.SplitHostPort(dest)
@@ -841,16 +880,21 @@ func isDomainTorrent(dest string) bool {
 	// сплошь аналитика (живые ложные баны 21 окт: tracker.comagic.ru,
 	// tracker.aviasales.com, tracker.zmaticoo.com). Торрент-трекеры на 443
 	// ловятся явным списком и ключевыми словами.
-	if port != "80" && port != "443" && port != "" && isTrackerHost(host) {
+	if (port != "80" || udp) && port != "443" && port != "" && isTrackerHost(host) {
 		return true
 	}
 
-	for _, kw := range torrentDestKeywords {
-		if strings.Contains(host, kw) {
-			return true
+	if hostSuffixIn(host, torrentDestSuffixes) || hasTorrentWord(host) {
+		return true
+	}
+	if torrentPort(port) {
+		for w := range torrentDestWords {
+			if w != "announce" && w != "nyaa" && w != "eztv" && strings.Contains(host, w) {
+				return true
+			}
 		}
 	}
-	return hasTorrentWord(host)
+	return false
 }
 
 // ── Детектор торрент-юзеров по access.log ────────────────────────────────────
@@ -861,14 +905,15 @@ func isDomainTorrent(dest string) bool {
 // собираем несколько независимых признаков (идеи fsnt-torrent-blocker,
 // Ezhik Torrent Guard, Karagiannis et al. IMC'04):
 //
-//  1. Разлёт: за окно ≥ fanoutThresh разных голых IP И ≥ fanoutPortThresh
-//     разных портов (у P2P у каждого пира свой порт, у веба всё на 443).
+//  1. Разлёт по TCP: за окно ≥ fanoutThresh разных голых IP И ≥ fanoutPortThresh
+//     разных портов (у P2P у каждого пира свой порт, у веба всё на 443), и пиры
+//     разбросаны по сетям, а не стоят фермой у одного хостера (swarmSpread).
 //     Порты легального разлёта (STUN/TURN, P2P обновлений Windows, пуши,
 //     Zoom, Steam) в счёт не идут.
 //  2. Подтверждённые пиры: xray уже распознал bittorrent и отправил в
 //     blackhole (строка "-> BLOCK" на голый публичный IP:порт>1024 — реклама
 //     идёт по доменам, SMTP на 25, приватные отсечены); IP из auto_peers
-//     (DPI поймал DHT/uTP/хендшейк к нему); один и тот же пир по TCP и по UDP.
+//     (DPI поймал DHT/uTP/хендшейк к нему); один пир по TCP и по UDP на BT-порту.
 //  3. Повтор: без подтверждения бан только по второму срабатыванию разлёта
 //     за fanoutRepeatWindow — одиночный всплеск не банит.
 //
@@ -980,7 +1025,6 @@ var fanoutIgnorePorts = [][2]int{
 type fanoutUser struct {
 	clientIP  string
 	peers     map[string]time.Time // IP пира → когда видели
-	ports     map[string]time.Time // порт пира → когда видели
 	tcpPeers  map[string]time.Time
 	udpPeers  map[string]time.Time
 	confirmed map[string]time.Time // подтверждённые торрент-пиры
@@ -1058,35 +1102,36 @@ func fanoutPeer(dest string) (proto, ip, port string) {
 	return proto, host, port
 }
 
-// confirmedCount — сколько подтверждённых пиров засчитать. block и dpi — поштучно.
-// Пара TCP+UDP к одному IP — признак P2P, но так же ходят клиенты игр и стримов:
-// к нескольким серверам одной сети или к серверам на одном-двух портах. У роя и
-// сети, и порты у каждого пира свои, поэтому tcp+udp-пиры считаем как меньшее из
-// числа сетей (/16, IPv6 — /32) и числа портов. Порт из 6881–6999 — торрентовый,
-// такой пир даёт свой счёт порта, даже если порт у всех один.
-func confirmedCount(u *fanoutUser) int {
-	n := 0
-	nets := map[string]bool{}
-	ports := map[string]bool{}
-	for ip := range u.confirmed {
-		if by := u.confBy[ip]; by == "block" || by == "dpi" {
-			n++
+// swarmSpread — разлёт по рою: сколько разных TCP-пиров, портов и сетей (/16,
+// IPv6 — /32) в окне. UDP не в счёт: звонки, трансляции P2P в браузере и игры
+// открывают десятки UDP-адресов, а торрент-клиент шлёт весь UDP с одного сокета,
+// и в access.log от него попадает только первый адрес. Порт из 6881–6999 у пиров
+// роя бывает одинаковым, поэтому такой пир даёт свой счёт порта.
+func swarmSpread(u *fanoutUser) (hosts, ports, nets int) {
+	for ip := range u.peers {
+		if _, ok := u.tcpPeers[ip]; ok {
+			hosts++
+		}
+	}
+	if hosts < fanoutThresh {
+		return hosts, 0, 0 // порты и сети считать рано
+	}
+	ps, ns := map[string]bool{}, map[string]bool{}
+	for ip := range u.peers {
+		if _, ok := u.tcpPeers[ip]; !ok {
 			continue
 		}
-		nets[peerNet(ip)] = true
+		ns[peerNet(ip)] = true
 		port := u.peerPort[ip]
 		if pn, err := strconv.Atoi(port); err == nil && pn >= btPortLo && pn <= btPortHi {
 			port = ip
 		}
-		ports[port] = true
+		ps[port] = true
 	}
-	if len(ports) < len(nets) {
-		return n + len(ports)
-	}
-	return n + len(nets)
+	return hosts, len(ps), len(ns)
 }
 
-// peerNet — сеть пира для confirmedCount: /16 для IPv4, /32 для IPv6.
+// peerNet — сеть пира для swarmSpread: /16 для IPv4, /32 для IPv6.
 func peerNet(ipStr string) string {
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
@@ -1172,7 +1217,7 @@ func isBlackholeTag(tag string) bool {
 func fanoutUserFor(key, clientIP string) *fanoutUser {
 	u := fanoutUsers[key]
 	if u == nil {
-		u = &fanoutUser{peers: map[string]time.Time{}, ports: map[string]time.Time{},
+		u = &fanoutUser{peers: map[string]time.Time{},
 			tcpPeers: map[string]time.Time{}, udpPeers: map[string]time.Time{},
 			confirmed: map[string]time.Time{}, peerPort: map[string]string{}, confBy: map[string]string{},
 			swept: map[string]time.Time{}, udpTags: map[string]time.Time{}, udpTagDst: map[string]string{}}
@@ -1187,7 +1232,7 @@ func fanoutUserFor(key, clientIP string) *fanoutUser {
 // fanoutEvaluate — под fanoutMu. Сбрасывает счётчики юзера после бана.
 func fanoutEvaluate(key string, u *fanoutUser, now time.Time) fanoutVerdict {
 	cutoff := now.Add(-fanoutWindow)
-	for _, m := range []map[string]time.Time{u.peers, u.ports, u.tcpPeers, u.udpPeers, u.confirmed, u.swept, u.udpTags} {
+	for _, m := range []map[string]time.Time{u.peers, u.tcpPeers, u.udpPeers, u.confirmed, u.swept, u.udpTags} {
 		pruneSeen(m, cutoff)
 	}
 	for ip := range u.udpTagDst {
@@ -1195,9 +1240,11 @@ func fanoutEvaluate(key string, u *fanoutUser, now time.Time) fanoutVerdict {
 			delete(u.udpTagDst, ip)
 		}
 	}
-	// Karagiannis: один и тот же пир и по TCP, и по UDP — почти всегда P2P.
+	// Один и тот же пир и по TCP, и по UDP. Сам по себе это не торрент: так же ходят
+	// звонки мессенджеров и игровые серверы: у большинства таких банов рядом нет
+	// ни трекера, ни DHT, ни хендшейка. Считаем только на BT-портах.
 	for ip, t := range u.tcpPeers {
-		if _, ok := u.udpPeers[ip]; ok {
+		if _, ok := u.udpPeers[ip]; ok && torrentPort(u.peerPort[ip]) {
 			u.confirmed[ip] = t
 			if u.confBy[ip] == "" {
 				u.confBy[ip] = "tcp+udp"
@@ -1218,12 +1265,14 @@ func fanoutEvaluate(key string, u *fanoutUser, now time.Time) fanoutVerdict {
 			delete(u.peerPort, ip)
 		}
 	}
-	v := fanoutVerdict{Key: key, ClientIP: u.clientIP, Hosts: len(u.peers), Ports: len(u.ports), Confirmed: confirmedCount(u)}
+	v := fanoutVerdict{Key: key, ClientIP: u.clientIP, Confirmed: len(u.confirmed)}
+	var nets int
+	v.Hosts, v.Ports, nets = swarmSpread(u)
 
-	spread := fanoutThresh > 0 && v.Hosts >= fanoutThresh && v.Ports >= fanoutPortThresh
+	spread := fanoutThresh > 0 && v.Hosts >= fanoutThresh && v.Ports >= fanoutPortThresh && nets*2 >= v.Hosts
 	if spread {
 		u.hits = append(u.hits, now)
-		u.peers, u.ports = map[string]time.Time{}, map[string]time.Time{} // копим заново
+		u.peers = map[string]time.Time{} // копим заново
 	}
 	rcut := now.Add(-fanoutRepeatWindow)
 	var recent []time.Time
@@ -1298,13 +1347,12 @@ func sweepObserve(u *fanoutUser, ip, port string, at, now time.Time) (inSweep bo
 	if len(near) < sweepMin {
 		return false, len(near)
 	}
-	for nip, nport := range near {
+	for nip := range near {
 		u.swept[nip] = now
 		delete(u.peers, nip)
 		delete(u.udpPeers, nip)
 		delete(u.udpTags, nip)
 		delete(u.udpTagDst, nip)
-		delete(u.ports, nport)
 	}
 	if now.Sub(u.sweptLog) > fanoutWindow {
 		u.sweptLog = now
@@ -1394,17 +1442,22 @@ func fanoutObserveAt(clientIP, email, dest, tag string, at, now time.Time) fanou
 		fanoutSrc[clientIP][email] = now
 	}
 	proto, ip, port := fanoutPeer(dest)
-	if ip == "" {
+	if ip == "" || isNotTorrentDst(net.JoinHostPort(ip, port)) {
 		return fanoutVerdict{}
 	}
 	key := email
 	if key == "" {
 		key = "ip:" + clientIP
 	}
-	if notePopular(ip, key, now) && !isBlackholeTag(tag) {
-		return fanoutVerdict{}
+	if popular := notePopular(ip, key, now); techUser(key) || (popular && !isBlackholeTag(tag)) {
+		return fanoutVerdict{} // за техюзером моста сотни людей: копить его пиров незачем
 	}
 	u := fanoutUserFor(key, clientIP)
+	_, inTCP := u.tcpPeers[ip]
+	_, inUDP := u.udpPeers[ip]
+	_, inConf := u.confirmed[ip]
+	_, inPeers := u.peers[ip]
+	known := inPeers && (proto == "udp" && inUDP || proto != "udp" && inTCP) && (inConf || !isBlackholeTag(tag))
 	cluster := 1
 	if proto == "udp" && !isBlackholeTag(tag) {
 		var in bool
@@ -1413,7 +1466,6 @@ func fanoutObserveAt(clientIP, email, dest, tag string, at, now time.Time) fanou
 		}
 	}
 	u.peers[ip] = now
-	u.ports[port] = now
 	u.peerPort[ip] = port
 	if proto == "udp" {
 		u.udpPeers[ip] = now
@@ -1428,6 +1480,9 @@ func fanoutObserveAt(clientIP, email, dest, tag string, at, now time.Time) fanou
 		// идёт плотная пачка UDP — возможно, опрос серверов ещё дочитывается;
 		// оценим на следующей строке, когда станет ясно
 		return fanoutVerdict{}
+	}
+	if known {
+		return fanoutVerdict{} // ничего нового: решение не изменится
 	}
 	return fanoutEvaluate(key, u, now)
 }
@@ -1525,6 +1580,22 @@ func fanoutApply(v fanoutVerdict) {
 	punish(v.ClientIP, v.Key, v.Reason+" user:"+v.Key, !v.Shared && !v.Protected)
 }
 
+// caughtTTL: сколько секунд пойманный DPI адрес лежит в ipset (как при создании набора).
+const caughtTTL = 86400
+
+// caughtFresh: строка «add набор IP timeout N» — адрес, пойманный за последнее окно.
+// Домашний IP, на котором торрент ловили утром, днём может быть собеседником в звонке.
+func caughtFresh(f []string) bool {
+	if len(f) < 3 || f[0] != "add" {
+		return false
+	}
+	if len(f) >= 5 && f[3] == "timeout" {
+		left, err := strconv.Atoi(f[4])
+		return err == nil && left >= caughtTTL-int(fanoutWindow.Seconds())-10
+	}
+	return true
+}
+
 // readCaughtPeers: содержимое ipset auto_peers_v4/v6 (пиры, пойманные DPI).
 func readCaughtPeers() map[string]bool {
 	caught := map[string]bool{}
@@ -1535,7 +1606,7 @@ func readCaughtPeers() map[string]bool {
 		}
 		for _, l := range strings.Split(string(out), "\n") {
 			f := strings.Fields(l)
-			if len(f) >= 3 && f[0] == "add" {
+			if caughtFresh(f) {
 				caught[f[2]] = true
 			}
 		}
@@ -1602,6 +1673,20 @@ func noteLogOpen(path string, err error) {
 	}
 }
 
+// ambiguousTorrentPort: порт из торрент-диапазона, где сниффер xray ошибается на играх и звонках.
+func ambiguousTorrentPort(dest string) bool {
+	s := strings.TrimPrefix(strings.TrimPrefix(dest, "tcp:"), "udp:")
+	_, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return false
+	}
+	return (n >= 6881 && n <= 6889) || n == 51413 || n == 21413 || n == 17417 || n == 37305
+}
+
 func monitorLog(path string) {
 	scope := logScope(path) // контейнер этого лога, если xray на машине несколько
 	f, err := os.Open(path)
@@ -1644,6 +1729,16 @@ func monitorLog(path string) {
 		clientIP, destAddr, email, matched := parseXrayLogLine(line, torrentTag)
 		email = scopeKey(scope, email)
 
+		if lineOutboundTag(line) == "PORT_BLOCK" {
+			continue
+		}
+		if matched && ambiguousTorrentPort(destAddr) {
+			// порт мог быть у игры или звонка: xray соединение уже срезал,
+			// ни пользователя, ни адрес не баним
+			log.Printf("AMBIGUOUS_TORRENT_PORT user=%s dst=%s — no user/IP ban", email, destAddr)
+			continue
+		}
+
 		if !matched {
 			dest := extractDestFromLine(line)
 			if dest != "" {
@@ -1663,6 +1758,11 @@ func monitorLog(path string) {
 
 		if clientIP != "" && email != "" {
 			fanoutObserve(clientIP, email, "", torrentTag, time.Now()) // только учёт источника
+		}
+		if destAddr != "" && isNotTorrentDst(destAddr) {
+			// сервис из списка «не торрент»: сниффер ошибается, не баним и пира не заносим
+			log.Printf("NOT_TORRENT %s user=%s dst=%s — назначение из списка, не баню", clientIP, email, destAddr)
+			continue
 		}
 		if _, _, weak := weakUDPTag(destAddr); weak {
 			// UDP вне BT-портов: uTP-сниффер xray ошибается на игровых пакетах.
@@ -1836,6 +1936,53 @@ func sportSafe(port string) bool {
 	return n < 32768
 }
 
+// sportDropArgs — аргументы правила DROP по source-порту.
+//
+// Режем ТОЛЬКО ответы на соединения, которые открыл сам сервер (или клиент за
+// FORWARD): --ctstate ESTABLISHED --ctdir REPLY. Это ровно «ответ трекера/пира».
+// Без этого условия правило било по своим же:
+//   - на нодах ip_local_port_range часто 1024-65535 (а не 32768-60999), и xray,
+//     открывая loopback-соединение 127.0.0.1:x → 127.0.0.1:19461, получал
+//     исходный порт 6972/4662 — его SYN в INPUT дропался;
+//   - CGNAT мобильных/домашних операторов выдаёт абоненту любые порты, и клиент
+//     с исходным 6889/3659 не мог подключиться к :443/:8443 (SYN → DROP, ретраи).
+//
+// Входящие соединения клиентов имеют направление ORIGINAL и под правило не попадают.
+func sportDropArgs(op, chain, proto, port string) []string {
+	return []string{op, chain, "-p", proto, "--sport", port,
+		"-m", "conntrack", "--ctstate", "ESTABLISHED", "--ctdir", "REPLY",
+		"-j", "DROP"}
+}
+
+// dportDropArgs — DROP по порту назначения (OUTPUT/FORWARD), только для пакетов
+// в направлении ORIGINAL, т.е. соединений, которые открываем МЫ (к трекеру/пиру).
+// Без --ctdir ORIGINAL правило резало и наш SYN-ACK клиенту, пришедшему с
+// исходного порта 6969/3659/2710 (CGNAT) — клиент не мог подключиться.
+func dportDropArgs(op, chain, proto, port string) []string {
+	return []string{op, chain, "-p", proto, "--dport", port,
+		"-m", "conntrack", "--ctdir", "ORIGINAL", "-j", "DROP"}
+}
+
+func legacyDportDropArgs(op, chain, proto, port string) []string {
+	return []string{op, chain, "-p", proto, "--dport", port, "-j", "DROP"}
+}
+
+// legacySportDropArgs — форма правила до 2026-11-13 (без conntrack). Нужна только
+// чтобы cleanup снял её с нод, обновлённых поверх старой версии.
+func legacySportDropArgs(op, chain, proto, port string) []string {
+	return []string{op, chain, "-p", proto, "--sport", port, "-j", "DROP"}
+}
+
+// deleteAll повторяет -D, пока правило есть (после iptables-restore + старта
+// демона одно и то же правило могло оказаться в цепочке несколько раз).
+func deleteAll(ipt string, args []string) {
+	for i := 0; i < 32; i++ {
+		if exec.Command(ipt, args...).Run() != nil {
+			return
+		}
+	}
+}
+
 func applyPortBlock() int {
 	count := 0
 	for _, ipt := range []string{"iptables", "ip6tables"} {
@@ -1845,16 +1992,18 @@ func applyPortBlock() int {
 					continue
 				}
 				for _, chain := range dpiHooks {
-					dir := "--dport"
 					if chain == "INPUT" {
 						// INPUT ловим по source-порту — только если он не
 						// эфемерный (иначе задели бы клиентов).
 						if !sportSafe(port) {
 							continue
 						}
-						dir = "--sport"
+						if exec.Command(ipt, sportDropArgs("-A", chain, proto, port)...).Run() == nil {
+							count++
+						}
+						continue
 					}
-					if exec.Command(ipt, "-A", chain, "-p", proto, dir, port, "-j", "DROP").Run() == nil {
+					if exec.Command(ipt, dportDropArgs("-A", chain, proto, port)...).Run() == nil {
 						count++
 					}
 				}
@@ -1864,15 +2013,15 @@ func applyPortBlock() int {
 					continue
 				}
 				// --dport безопасен для любых портов: блокируем «хостинг» торрент-порта.
-				if exec.Command(ipt, "-A", "FORWARD", "-p", proto, "--dport", port, "-j", "DROP").Run() == nil {
+				if exec.Command(ipt, dportDropArgs("-A", "FORWARD", proto, port)...).Run() == nil {
 					count++
 				}
 				// --sport только для неэфемерных портов, иначе рискуем клиентами.
 				if sportSafe(port) {
-					if exec.Command(ipt, "-A", "FORWARD", "-p", proto, "--sport", port, "-j", "DROP").Run() == nil {
+					if exec.Command(ipt, sportDropArgs("-A", "FORWARD", proto, port)...).Run() == nil {
 						count++
 					}
-					if exec.Command(ipt, "-A", "INPUT", "-p", proto, "--sport", port, "-j", "DROP").Run() == nil {
+					if exec.Command(ipt, sportDropArgs("-A", "INPUT", proto, port)...).Run() == nil {
 						count++
 					}
 				}
@@ -1987,7 +2136,9 @@ func httpSigRules() [][]string {
 		}
 		rules = append(rules, append(args, "-j", "DROP"))
 	}
-	return rules
+	// UDP-трекеры на порту 80 (BEP15, магия connect). RETURN по порту 80 их отпускал.
+	return append(rules, []string{"-A", dpiChain, "-p", "udp", "--dport", "80",
+		"-m", "string", "--algo", "bm", "--to", "1500", "--hex-string", "|0000041727101980|", "-j", "DROP"})
 }
 
 // catchChainRules: CATCH_PEER/CATCH_TRACKER заносят dst в ipset и дропают.
@@ -2006,7 +2157,7 @@ func catchChainRules(ipt, chain, set string) [][]string {
 		rules = append(rules, []string{"-A", chain, "-d", n, "-j", "DROP"})
 	}
 	rules = append(rules,
-		[]string{"-A", chain, "-j", "SET", "--add-set", set, "dst"},
+		[]string{"-A", chain, "-j", "SET", "--add-set", set, "dst", "--exist", "--timeout", strconv.Itoa(caughtTTL)},
 		[]string{"-A", chain, "-j", "DROP"})
 	return rules
 }
@@ -2385,6 +2536,7 @@ func main() {
 	// разбор логов могли бы задеть свою инфраструктуру.
 	addLocalIPs()
 	loadBypassFile(bypassFile)
+	loadNotTorrentFile(notTorrentFile)
 	loadProtectedUsers(protectedUsersFile)
 	bindLogsToContainers()
 
@@ -2424,6 +2576,7 @@ func main() {
 				// перечитать белый список без перезапуска (добавили мост/релей)
 				loadBypassFile(bypassFile)
 				loadProtectedUsers(protectedUsersFile)
+				loadNotTorrentFile(notTorrentFile)
 				continue
 			}
 			// Остановленный блокер не должен держать юзеров вне инбаундов:
