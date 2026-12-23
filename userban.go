@@ -202,13 +202,50 @@ func dockerExec(ctr string, stdin string, args ...string) (string, error) {
 	return string(out), err
 }
 
-// xrayAPISocket: имя абстрактного сокета API из /proc/net/unix контейнера.
+// apiSocketOwnerCmd: сокеты, открытые процессом xray этого контейнера.
+// Один ls на процесс: у загруженного xray десятки тысяч fd, и readlink на каждый не
+// укладывался бы в таймаут docker exec.
+const apiSocketOwnerCmd = `for p in /proc/[0-9]*; do read -r n < "$p/comm" 2>/dev/null || continue; case "$n" in rw-core|xray) ls -l "$p/fd" 2>/dev/null || true;; esac; done`
+
+// xrayAPISocket: имя абстрактного сокета API контейнера. Контейнеры с host-сетью
+// видят в /proc/net/unix чужие сокеты, поэтому берём тот, который держит свой xray.
 func xrayAPISocket(ctr string) string {
 	out, err := dockerExec(ctr, "", "cat", "/proc/net/unix")
 	if err != nil {
 		return ""
 	}
-	return parseAPISocket(out)
+	links, err := dockerExec(ctr, "", "sh", "-c", apiSocketOwnerCmd)
+	if err != nil {
+		links = "" // список мог оборваться на полпути: лучше без него
+	}
+	return pickAPISocket(out, links)
+}
+
+// pickAPISocket: сокет, inode которого есть среди открытых файлов xray. Если список
+// файлов прочитать не удалось — единственный сокет, а при нескольких не угадываем.
+func pickAPISocket(procNetUnix, fdLinks string) string {
+	owned := map[string]bool{}
+	for _, l := range strings.Fields(fdLinks) {
+		if strings.HasPrefix(l, "socket:[") {
+			owned[strings.TrimSuffix(strings.TrimPrefix(l, "socket:["), "]")] = true
+		}
+	}
+	names := map[string]bool{}
+	for _, l := range strings.Split(procNetUnix, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 8 || !strings.HasPrefix(f[7], "@xtls-api-") {
+			continue
+		}
+		name := strings.TrimPrefix(f[7], "@")
+		if owned[f[6]] {
+			return name
+		}
+		names[name] = true
+	}
+	if len(owned) > 0 || len(names) != 1 {
+		return ""
+	}
+	return parseAPISocket(procNetUnix)
 }
 
 func parseAPISocket(procNetUnix string) string {
@@ -235,7 +272,7 @@ func newXrayAPI(ctr string) (*xrayAPI, error) {
 	}
 	sock := xrayAPISocket(ctr)
 	if sock == "" {
-		return nil, fmt.Errorf("сокет @xtls-api-* в %s не найден", ctr)
+		return nil, fmt.Errorf("свой сокет @xtls-api-* в %s не найден", ctr)
 	}
 	return &xrayAPI{ctr: ctr, server: "--server=unix-abstract:" + sock}, nil
 }
@@ -471,6 +508,53 @@ func skippedNote(s []string) string {
 	return fmt.Sprintf(", не тронуты (протокол без восстановления): %v", s)
 }
 
+// unbanGiveUp: сколько после срока пытаться вернуть юзера в недоступный контейнер.
+// Дольше не нужно: xray при запуске получает всех юзеров от панели.
+const unbanGiveUp = 6 * time.Hour
+
+// restartedSince: контейнер удалён или запущен позже t — юзера уже вернула панель.
+func restartedSince(ctr string, t time.Time) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.StartedAt}}", ctr).CombinedOutput()
+	return startedAfter(string(out), err != nil, t)
+}
+
+func startedAfter(out string, failed bool, t time.Time) bool {
+	if failed {
+		return strings.Contains(strings.ToLower(out), "no such")
+	}
+	at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(out))
+	return err == nil && at.After(t)
+}
+
+// ownerOfTag: другой контейнер, где есть этот инбаунд. Старая версия на машине с двумя
+// xray могла убрать юзера через чужой сокет, а записать на свой контейнер.
+func ownerOfTag(apis map[string]*xrayAPI, tag, not string) *xrayAPI {
+	for _, c := range xrayContainers() {
+		if c == not {
+			continue
+		}
+		if api, err := cachedAPI(apis, c); err == nil {
+			if tags, err := api.inboundTags(); err == nil && len(tags) > 0 && !tagGone(tags, tag) {
+				return api
+			}
+		}
+	}
+	return nil
+}
+
+// tagGone: инбаунд убрали из профиля. Возвращать некуда, а повтор был бы вечным.
+// Пустой список — xray ещё поднимается, ждём.
+func tagGone(tags []string, tag string) bool {
+	for _, t := range tags {
+		if t == tag {
+			return false
+		}
+	}
+	return len(tags) > 0
+}
+
 // unbanUser возвращает юзера во все инбаунды, откуда убрали.
 func unbanUser(key string) {
 	_, email := splitKey(key)
@@ -486,6 +570,10 @@ func unbanUser(key string) {
 		api, err := cachedAPI(apis, e.Ctr)
 		if err != nil {
 			apiFailed(err)
+			if time.Since(ub.Until) > unbanGiveUp && restartedSince(e.Ctr, ub.Blocked) {
+				log.Printf("USER_UNBAN %s: %s недоступен дольше %v и перезапускался (или удалён) — запись закрыта", email, e.Ctr, unbanGiveUp)
+				continue
+			}
 			left = append(left, e) // повторим на следующем тике, запись сохраняется
 			continue
 		}
@@ -493,6 +581,17 @@ func unbanUser(key string) {
 			continue // remnanode уже вернул сам (рестарт/синк)
 		}
 		if err := api.addUser(e); err != nil {
+			if tags, terr := api.inboundTags(); terr == nil && tagGone(tags, e.Tag) {
+				if other := ownerOfTag(apis, e.Tag, e.Ctr); other != nil {
+					if err := other.addUser(e); err != nil {
+						log.Printf("USER_UNBAN %s: %s: %v", email, other.ctr, err)
+						left = append(left, e)
+					}
+					continue
+				}
+				log.Printf("USER_UNBAN %s: инбаунда %s больше нет — запись закрыта", email, e.Tag)
+				continue
+			}
 			log.Printf("USER_UNBAN %s: %v", email, err)
 			left = append(left, e)
 		}

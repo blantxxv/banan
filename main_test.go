@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -140,6 +141,29 @@ func TestBridgePortsExcluded(t *testing.T) {
 	}
 	if sportSafe("51413") {
 		t.Errorf("sportSafe разрешил --sport для эфемерного 51413 — риск для клиентов")
+	}
+}
+
+// Правило по --sport обязано резать только ОТВЕТЫ на соединения сервера
+// (--ctstate ESTABLISHED --ctdir REPLY). Без этого DROP задевал входящих
+// клиентов, которым CGNAT выдал порт 6881-6999/3659/…, и loopback-SYN xray.
+func TestSportDropOnlyReplies(t *testing.T) {
+	got := strings.Join(sportDropArgs("-A", "INPUT", "tcp", "6969"), " ")
+	want := "-A INPUT -p tcp --sport 6969 -m conntrack --ctstate ESTABLISHED --ctdir REPLY -j DROP"
+	if got != want {
+		t.Fatalf("sportDropArgs:\n got  %q\n want %q", got, want)
+	}
+	gotD := strings.Join(dportDropArgs("-A", "OUTPUT", "udp", "6969"), " ")
+	wantD := "-A OUTPUT -p udp --dport 6969 -m conntrack --ctdir ORIGINAL -j DROP"
+	if gotD != wantD {
+		t.Fatalf("dportDropArgs:\n got  %q\n want %q", gotD, wantD)
+	}
+	if strings.Join(legacyDportDropArgs("-D", "FORWARD", "tcp", "6880"), " ") != "-D FORWARD -p tcp --dport 6880 -j DROP" {
+		t.Fatalf("legacyDportDropArgs должен совпадать со старой формой правила")
+	}
+	legacy := strings.Join(legacySportDropArgs("-D", "INPUT", "udp", "6881:6999"), " ")
+	if legacy != "-D INPUT -p udp --sport 6881:6999 -j DROP" {
+		t.Fatalf("legacySportDropArgs должен совпадать со старой формой правила: %q", legacy)
 	}
 }
 
@@ -462,7 +486,7 @@ func TestPopularServersNotPeers(t *testing.T) {
 	// а свои пиры у того же юзера — по-прежнему разлёт
 	var v fanoutVerdict
 	for i := 0; i < 2*fanoutThresh && !v.Ban; i++ {
-		v = feedLine(fmt.Sprintf("from 11.8.1.9:%d accepted udp:11.%d.%d.77:%d [x >> DIRECT] email: 2003", i, 150+i%60, i/60, 20000+i*7), now.Add(13*time.Minute+time.Duration(i)*time.Second))
+		v = feedLine(fmt.Sprintf("from 11.8.1.9:%d accepted tcp:11.%d.%d.77:%d [x >> DIRECT] email: 2003", i, 150+i%60, i/60, 20000+i*7), now.Add(13*time.Minute+time.Duration(i)*time.Second))
 	}
 	if !v.Ban {
 		t.Fatalf("свой рой после общих серверов должен банить: %+v", v)
@@ -526,8 +550,8 @@ func TestGameSweepNotTorrent(t *testing.T) {
 	launch(33, 19)
 }
 
-// Торрент с DHT: пиры по одному, вне плотных пачек — бан по второму разлёту как раньше,
-// и волны DHT по 3–5 запросов опросом серверов не считаются.
+// Торрент с DHT: UDP-разлёт сам по себе не банит (так же выглядят звонки), но пиры
+// копятся, и как только DPI поймал троих из них (d1:ad2:id20:), юзер получает бан.
 func TestDHTSpreadStillBanned(t *testing.T) {
 	resetBypass()
 	resetFanout()
@@ -544,8 +568,16 @@ func TestDHTSpreadStillBanned(t *testing.T) {
 			v = feedLine(l, now.Add(time.Duration(wave)*3*time.Second))
 		}
 	}
-	if !v.Ban || !strings.HasPrefix(v.Reason, "peer_fanout:") {
-		t.Fatalf("DHT-разлёт должен банить: %+v после %d пиров", v, n)
+	if v.Ban {
+		t.Fatalf("UDP-разлёт без подтверждения банить не должен: %+v", v)
+	}
+	caught := map[string]bool{}
+	for k := n - 3; k < n; k++ {
+		caught[fmt.Sprintf("11.%d.%d.%d", 70+k%50, k/50, k%200)] = true
+	}
+	vs := fanoutConfirmPeers(caught, now.Add(2*time.Minute))
+	if len(vs) != 1 || !vs[0].Ban || !strings.HasPrefix(vs[0].Reason, "torrent_peers:3") {
+		t.Fatalf("DHT, пойманный DPI, должен банить: %+v", vs)
 	}
 }
 
@@ -598,7 +630,7 @@ func TestFanoutEncryptedNeedsRepeat(t *testing.T) {
 		"11.12.13.140:47335", "11.13.16.130:11720", "11.14.38.128:36709", "11.15.25.249:2279"}
 	feed := func(round, n int) (v fanoutVerdict, at int) {
 		for i := 0; i < n; i++ {
-			p := fmt.Sprintf("81.%d.%d.7:%d", round, i, 10000+round*100+i)
+			p := fmt.Sprintf("%d.%d.9.7:%d", 81+round, i, 10000+round*100+i)
 			if round == 0 && i < len(live) {
 				p = live[i]
 			}
@@ -666,23 +698,63 @@ func TestFanoutDPIConfirms(t *testing.T) {
 	}
 }
 
-// Karagiannis: один пир и по TCP, и по UDP (пиры роя — в разных сетях, порты свои).
+// Один пир и по TCP, и по UDP: на BT-порту — подтверждение, на случайном — нет
+// (звонки imo/VK и игровые серверы ходят так же).
 func TestFanoutTCPUDPPair(t *testing.T) {
+	for _, c := range []struct {
+		port func(i int) int
+		ban  bool
+	}{
+		{func(i int) int { return 6881 + i }, true},
+		{func(i int) int { return 10786 + i*1013 }, false},
+	} {
+		resetBypass()
+		resetFanout()
+		t0 := time.Now()
+		var v fanoutVerdict
+		for i := 0; i < 3; i++ {
+			ip := fmt.Sprintf("46.%d.88.%d", 187+i, 30+i)
+			feedLine(fmt.Sprintf("from 11.8.148.112:%d accepted tcp:%s:%d [x >> DIRECT] email: 4", i, ip, c.port(i)), t0)
+			v = feedLine(fmt.Sprintf("from 11.8.148.112:%d accepted udp:%s:%d [x >> DIRECT] email: 4", i, ip, c.port(i)), t0)
+		}
+		if v.Ban != c.ban {
+			t.Fatalf("порт %d: ban=%v, ждали %v: %+v", c.port(0), v.Ban, c.ban, v)
+		}
+		if c.ban && strings.Count(v.Reason, "/tcp+udp") != 3 {
+			t.Fatalf("в причине нет пар TCP+UDP: %q", v.Reason)
+		}
+	}
+}
+
+// Звонки, трансляции P2P в браузере, игры: много голых IP, но по UDP — не рой.
+func TestUDPSpreadNotTorrent(t *testing.T) {
 	resetBypass()
 	resetFanout()
 	t0 := time.Now()
-	var v fanoutVerdict
-	for i := 0; i < 3; i++ {
-		ip := fmt.Sprintf("46.%d.88.%d", 187+i, 30+i)
-		port := 10786 + i*1013
-		feedLine(fmt.Sprintf("from 11.8.148.112:%d accepted tcp:%s:%d [x >> DIRECT] email: 4", i, ip, port), t0)
-		v = feedLine(fmt.Sprintf("from 11.8.148.112:%d accepted udp:%s:%d [x >> DIRECT] email: 4", i, ip, port), t0)
+	for i := 0; i < 300; i++ {
+		l := fmt.Sprintf("from 11.8.2.9:%d accepted udp:%d.%d.7.9:%d [x >> DIRECT] email: 5001", i, 60+i%90, i%200, 20000+i*31)
+		if v := feedLine(l, t0.Add(time.Duration(i)*time.Second)); v.Ban {
+			t.Fatalf("UDP-разлёт забанен: %+v", v)
+		}
 	}
-	if !v.Ban {
-		t.Fatalf("3 пира TCP+UDP — бан: %+v", v)
+	// TCP-ферма одного хостера: адресов и портов много, сеть одна
+	resetFanout()
+	for i := 0; i < 200; i++ {
+		l := fmt.Sprintf("from 11.8.2.9:%d accepted tcp:60.70.%d.%d:%d [x >> DIRECT] email: 5002", i, i/100, 1+i%100, 20000+i*31)
+		if v := feedLine(l, t0.Add(time.Duration(i)*time.Second)); v.Ban {
+			t.Fatalf("ферма одной сети забанена: %+v", v)
+		}
 	}
-	if !strings.Contains(v.Reason, "46.189.88.32:12812/tcp+udp") || strings.Count(v.Reason, "/tcp+udp") != 3 {
-		t.Fatalf("в причине нет пар TCP+UDP: %q", v.Reason)
+}
+
+// Адреса самого клиента (464XLAT, TEST-NET в TUN) и домашних VPN — не пиры.
+func TestClientSideNetsNotPeers(t *testing.T) {
+	resetBypass()
+	resetFanout()
+	for i, ip := range []string{"192.0.0.2", "192.0.0.6", "203.0.113.1", "198.51.100.1", "192.0.2.1", "25.4.229.8", "26.71.169.92"} {
+		if v := feedLine(fmt.Sprintf("from 11.8.2.9:%d accepted udp:%s:%d [x -> BLOCK] email: 5003", i, ip, 50000+i), time.Now()); v.Ban || v.Confirmed > 0 {
+			t.Fatalf("%s засчитан пиром: %+v", ip, v)
+		}
 	}
 }
 
@@ -905,6 +977,77 @@ func TestParseAPISocket(t *testing.T) {
 	}
 }
 
+// На машине с двумя xray в host-сети видны оба сокета: берём свой, чужой — никогда.
+func TestPickAPISocket(t *testing.T) {
+	const h = "Num RefCount Protocol Flags Type St Inode Path\n"
+	line := func(inode, name string) string {
+		return "0000000000000000: 00000002 00000000 00010000 0001 01 " + inode + " @" + name + "\n"
+	}
+	two := h + line("10", "xtls-api-чужой") + line("20", "xtls-api-свой")
+	for _, c := range []struct{ name, proc, links, want string }{
+		{"свой второй", two, "/dev/null\nsocket:[20]\nsocket:[99]\n", "xtls-api-свой"},
+		{"владелец неизвестен, сокетов два", two, "", ""},
+		{"владелец неизвестен, сокет один", h + line("10", "xtls-api-a") + line("11", "xtls-api-a"), "", "xtls-api-a"},
+		{"свой ещё не открыт, виден чужой", h + line("10", "xtls-api-чужой"), "socket:[99]", ""},
+	} {
+		if got := pickAPISocket(c.proc, c.links); got != c.want {
+			t.Errorf("%s: %q, ждали %q", c.name, got, c.want)
+		}
+	}
+}
+
+// Запись о бане закрываем без возврата, только если xray с тех пор перезапускался.
+func TestStartedAfter(t *testing.T) {
+	ban := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		out    string
+		failed bool
+		want   bool
+	}{
+		{"2026-12-02T16:00:00.123456789Z\n", false, true},
+		{"2026-12-01T16:00:00Z\n", false, false},
+		{"Error: No such object: remnanode", true, true},
+		{"Cannot connect to the Docker daemon", true, false},
+		{"", false, false},
+	} {
+		if got := startedAfter(c.out, c.failed, ban); got != c.want {
+			t.Errorf("%q: %v", c.out, got)
+		}
+	}
+}
+
+func TestPickAPISocketFromLs(t *testing.T) {
+	proc := "0: 00000002 00000000 00010000 0001 01 10 @xtls-api-a\n0: 00000002 00000000 00010000 0001 01 20 @xtls-api-b\n"
+	ls := "total 0\nlrwx------ 1 root root 64 Dec 22 10:00 7 -> socket:[20]\nlrwx------ 1 root root 64 Dec 22 10:00 8 -> 'anon_inode:[eventpoll]'\n"
+	if got := pickAPISocket(proc, ls); got != "xtls-api-b" {
+		t.Fatalf("%q", got)
+	}
+}
+
+func TestCaughtFresh(t *testing.T) {
+	for l, want := range map[string]bool{
+		"add auto_peers_v4 1.2.3.4 timeout 86390": true, "add auto_peers_v4 1.2.3.4 timeout 40000": false,
+		"add auto_peers_v4 1.2.3.4": true, "create auto_peers_v4 hash:ip family inet": false,
+	} {
+		if got := caughtFresh(strings.Fields(l)); got != want {
+			t.Errorf("%s: %v", l, got)
+		}
+	}
+}
+
+func TestLooseWordsKeepCommonWholeOnly(t *testing.T) {
+	if isDomainTorrent("tcp:announcements.example.com:1337") || !isDomainTorrent("tcp:freerutor.com:2710") {
+		t.Fatal("announcements — не трекер, freerutor:2710 — трекер")
+	}
+}
+
+// Инбаунд убрали из профиля — возврат юзера закрываем, а не повторяем каждую минуту.
+func TestTagGone(t *testing.T) {
+	if tagGone([]string{"A", "B"}, "A") || !tagGone([]string{"B"}, "A") || tagGone(nil, "A") {
+		t.Fatal("tagGone")
+	}
+}
+
 // Формат inbounduser — снят с живого мост (xray 26.7.28).
 func TestInboundUserAndRestoreConfig(t *testing.T) {
 	out := `{
@@ -950,7 +1093,7 @@ func TestInboundUserAndRestoreConfig(t *testing.T) {
 func TestTorrentWordsWholeOnly(t *testing.T) {
 	for _, d := range []string{
 		"tcp:announce.example.org:6969", "tcp:announce2.example.org:6969", "tcp:my-announce.example.org:80",
-		"tcp:magnet.example.org:8080", "tcp:magnetdl.com:8080", "tcp:nyaa.si:8080", "tcp:eztv.re:8080",
+		"tcp:magnetdl.com:8080", "tcp:nyaa.si:8080", "tcp:eztv.re:8080",
 		"tcp:torlock.com:8080", "tcp:retracker.local:80", "udp:retracker.example.org:2710",
 		"tcp:hyper-torrent.example.com:8001",
 	} {
@@ -964,6 +1107,7 @@ func TestTorrentWordsWholeOnly(t *testing.T) {
 		"udp:dvdcompanyaa.net:53", "udp:www.activeweekendskinnyaaa.com:53", "tcp:www.333nrnp3t65kuesceztv4.com:37",
 		"udp:www.doctorlockerbitscs.com:53", "udp:creatorlockerdiscountspro.com:53",
 		"udp:furnituretrackeraroundlynx.net:797", "udp:www.firstinsuretracker.org:554",
+		"tcp:quant-magnet.example.org:8450", "tcp:tracker1.stalcraft.net:6767", "tcp:bt1.archive.org:6969",
 	} {
 		if isDomainTorrent(d) {
 			t.Errorf("%s не должен считаться торрентом", d)
@@ -994,10 +1138,10 @@ func TestTechUserSourceNotInBypassNeverIPBanned(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		v = feedLine(fmt.Sprintf("from 203.0.113.208:%d accepted tcp:83.%d.1.1:%d [x -> BLOCK] email: 9001", i, i, 7000+i), t0)
 	}
-	if !v.Ban || v.Protected {
-		t.Fatalf("сценарий: бан без Protected, %+v", v)
+	if v.Ban {
+		t.Fatalf("пиров техюзера детектор считать не должен: %+v", v)
 	}
-	fanoutApply(v)
+	fanoutApply(fanoutVerdict{Ban: true, Key: "9001", ClientIP: "203.0.113.208", Reason: "torrent_peers:3"})
 	punish("203.0.113.208", "9001", "xray_tag:TORRENT", true)
 	blockedMu.Lock()
 	_, banned := blockedIPs["203.0.113.208"]
@@ -1061,6 +1205,28 @@ func TestReportUserBan(t *testing.T) {
 	case v := <-got:
 		t.Fatalf("лишний отчёт (техюзер?): %q", v)
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// Слово внутри чужого имени (из живых ложных банов) — не торрент.
+// Имя вместе с портом трекера — торрент, даже если слово склеено с другим.
+func TestRandomNamesNotBanworthy(t *testing.T) {
+	for dest, want := range map[string]bool{
+		"udp:www.gpsvillagewordler.org:53": false, "udp:doctorrent.org:23": false,
+		"udp:creativegatorrentals.org:53": false, "tcp:croconstrutora.com.br:993": false,
+		"udp:connectorrentdesi.net:554": false, "udp:nutritiontrutrackercricket.net:53": false,
+		"udp:hascriptstutorrent.net:53": false, "tcp:doctorrent.org:8443": false,
+		"udp:tracker.example.org:53": false, "tcp:tracker1.stalcraft.net:6767": false,
+		"tcp:freerutor.com:2710": true, "tcp:torrent-soft.net:2710": true, "tcp:bt.tapochek.net:2710": true,
+		"tcp:tracker.firebase.ws:5678": true, "tcp:tracker.filetracker.pl:8089": true,
+		"udp:tracker.dler.org:6969": true, "udp:tracker.example.org:80": true, "tcp:tr0.torrent4me.com:2710": true,
+	} {
+		if got := torrentBanworthy(dest, false); got != want {
+			t.Errorf("%s: %v, ожидали %v", dest, got, want)
+		}
+	}
+	if torrentBanworthy("tcp:bt1.archive.org:6969", true) {
+		t.Error("трекер архива с тегом не должен банить")
 	}
 }
 
@@ -1154,7 +1320,7 @@ func TestServerFarmPeersNotTorrent(t *testing.T) {
 		{"ферма серверов одной сети", [][2]string{{"11.212.196.230", "7684"}, {"11.212.198.26", "7684"}, {"11.212.193.204", "43210"}}, "", false},
 		{"стрим: одна сеть, случайные порты", [][2]string{{"11.232.106.24", "52562"}, {"11.232.106.36", "43873"}, {"11.232.106.37", "31765"}}, "", false},
 		{"fake-ip TUN клиента как block", [][2]string{{"11.153.116.163", "6008"}, {"11.153.43.62", "6006"}}, "198.18.0.1:42370", false},
-		{"рой: разные сети, случайные порты", [][2]string{{"11.31.135.213", "12829"}, {"11.168.5.80", "18626"}, {"11.11.161.33", "37270"}}, "", true},
+		{"звонок: разные сети, случайные порты", [][2]string{{"11.31.135.213", "12829"}, {"11.168.5.80", "18626"}, {"11.11.161.33", "37270"}}, "", false},
 		{"рой: разные сети, все на 6881", [][2]string{{"11.41.1.1", "6881"}, {"11.42.2.2", "6881"}, {"11.43.3.3", "6881"}}, "", true},
 	}
 	for _, c := range cases {
@@ -1177,5 +1343,31 @@ func TestServerFarmPeersNotTorrent(t *testing.T) {
 		if c.ban && !strings.HasPrefix(v.Reason, "torrent_peers:3") {
 			t.Errorf("%s: причина %q", c.name, v.Reason)
 		}
+	}
+}
+
+func TestMissingPackages(t *testing.T) {
+	none := func(string) (string, error) { return "", os.ErrNotExist }
+	all := func(string) (string, error) { return "/x", nil }
+	noNetstat := func(n string) (string, error) {
+		if n == "netstat" {
+			return "", os.ErrNotExist
+		}
+		return "/x", nil
+	}
+	if p := missingPackages(noNetstat, false); len(p) != 0 {
+		t.Fatalf("без --netstat ставить нечего: %v", p)
+	}
+	if p := missingPackages(noNetstat, true); len(p) != 1 || p[0] != "net-tools" {
+		t.Fatalf("%v", p)
+	}
+	if len(missingPackages(all, true)) != 0 || len(missingPackages(none, false)) != 3 {
+		t.Fatal("набор пакетов")
+	}
+}
+
+func TestGamePortNotBlocked(t *testing.T) {
+	if slices.Contains(trackerPorts, "3659") {
+		t.Fatal("3659 — игры EA, блокировать нельзя")
 	}
 }
